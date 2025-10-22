@@ -142,10 +142,10 @@ class MockNodeInfoAccessor : public NodeInfoAccessor {
                int64_t timeout_ms,
                std::optional<NodeID> node_id),
               (override));
-  MOCK_METHOD(void,
+  MOCK_METHOD(Status,
               AsyncSubscribeToNodeChange,
-              (std::function<void(NodeID, const rpc::GcsNodeInfo &)> subscribe,
-               StatusCallback done),
+              ((const SubscribeCallback<NodeID, rpc::GcsNodeInfo> &subscribe),
+               const StatusCallback &done),
               (override));
   MOCK_METHOD(const rpc::GcsNodeInfo *,
               Get,

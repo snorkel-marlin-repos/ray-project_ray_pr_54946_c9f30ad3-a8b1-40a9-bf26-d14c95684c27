@@ -79,7 +79,7 @@ class Raylet {
 
  private:
   /// Register GCS client.
-  void RegisterGcs();
+  ray::Status RegisterGcs();
 
   /// Accept a client connection.
   void DoAccept();

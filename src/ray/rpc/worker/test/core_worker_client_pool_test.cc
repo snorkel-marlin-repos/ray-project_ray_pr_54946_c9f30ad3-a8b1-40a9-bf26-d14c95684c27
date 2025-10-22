@@ -19,7 +19,6 @@
 #include <memory>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "gmock/gmock.h"
 #include "mock/ray/raylet_client/raylet_client.h"
@@ -44,19 +43,18 @@ class MockCoreWorkerClient : public CoreWorkerClientInterface {
   std::function<void()> unavailable_timeout_callback_;
 };
 
-namespace {
+class CoreWorkerClientPoolTest : public ::testing::Test {
+ public:
+  static rpc::Address CreateRandomAddress(const std::string &addr) {
+    rpc::Address address;
+    address.set_ip_address(addr);
+    address.set_raylet_id(NodeID::FromRandom().Binary());
+    address.set_worker_id(WorkerID::FromRandom().Binary());
+    return address;
+  }
+};
 
-rpc::Address CreateRandomAddress(const std::string &addr) {
-  rpc::Address address;
-  address.set_ip_address(addr);
-  address.set_raylet_id(NodeID::FromRandom().Binary());
-  address.set_worker_id(WorkerID::FromRandom().Binary());
-  return address;
-}
-
-}  // namespace
-
-TEST(CoreWorkerClientPoolTest, TestGC) {
+TEST_F(CoreWorkerClientPoolTest, TestGC) {
   // Test to make sure idle clients are removed eventually.
 
   CoreWorkerClientPool client_pool(
@@ -82,30 +80,20 @@ TEST(CoreWorkerClientPoolTest, TestGC) {
 
 class MockGcsClientNodeAccessor : public gcs::NodeInfoAccessor {
  public:
-  explicit MockGcsClientNodeAccessor(bool is_subscribed_to_node_change)
-      : gcs::NodeInfoAccessor(nullptr),
-        is_subscribed_to_node_change_(is_subscribed_to_node_change) {}
+  MockGcsClientNodeAccessor() : gcs::NodeInfoAccessor(nullptr) {}
 
-  bool IsSubscribedToNodeChange() const override { return is_subscribed_to_node_change_; }
+  bool IsSubscribedToNodeChange() const override { return true; }
 
-  MOCK_METHOD(const rpc::GcsNodeInfo *, Get, (const NodeID &, bool), (const, override));
-
-  MOCK_METHOD(void,
-              AsyncGetAll,
-              (const gcs::MultiItemCallback<rpc::GcsNodeInfo> &,
-               int64_t,
-               std::optional<NodeID>),
-              (override));
-
- private:
-  bool is_subscribed_to_node_change_;
+  MOCK_METHOD(const rpc::GcsNodeInfo *,
+              Get,
+              (const NodeID &node_id, bool filter_dead_nodes),
+              (const, override));
 };
 
 class MockGcsClient : public gcs::GcsClient {
  public:
-  explicit MockGcsClient(bool is_subscribed_to_node_change) {
-    this->node_accessor_ =
-        std::make_unique<MockGcsClientNodeAccessor>(is_subscribed_to_node_change);
+  MockGcsClient() {
+    this->node_accessor_ = std::make_unique<MockGcsClientNodeAccessor>();
   }
 
   MockGcsClientNodeAccessor &MockNodeAccessor() {
@@ -113,94 +101,33 @@ class MockGcsClient : public gcs::GcsClient {
   }
 };
 
-class DefaultUnavailableTimeoutCallbackTest : public ::testing::TestWithParam<bool> {
- public:
-  DefaultUnavailableTimeoutCallbackTest()
-      : is_subscribed_to_node_change_(GetParam()),
-        gcs_client_(is_subscribed_to_node_change_),
-        raylet_client_(std::make_shared<MockRayletClientInterface>()),
-        client_pool_(
-            std::make_unique<CoreWorkerClientPool>([this](const rpc::Address &addr) {
-              return std::make_shared<MockCoreWorkerClient>(
-                  CoreWorkerClientPool::GetDefaultUnavailableTimeoutCallback(
-                      &this->gcs_client_,
-                      this->client_pool_.get(),
-                      [this](const std::string &, int32_t) {
-                        return this->raylet_client_;
-                      },
-                      addr));
-            })) {}
+TEST_F(CoreWorkerClientPoolTest, TestGetDefaultUnavailableTimeoutCallbackNodeDead) {
+  auto gcs_client = std::make_unique<MockGcsClient>();
+  auto raylet_client = std::make_shared<MockRayletClientInterface>();
+  auto node_info = std::make_unique<rpc::GcsNodeInfo>();
 
-  bool is_subscribed_to_node_change_;
-  MockGcsClient gcs_client_;
-  std::shared_ptr<MockRayletClientInterface> raylet_client_;
-  std::unique_ptr<CoreWorkerClientPool> client_pool_;
-};
+  std::unique_ptr<CoreWorkerClientPool> client_pool;
+  client_pool = std::make_unique<CoreWorkerClientPool>([&](const rpc::Address &addr) {
+    return std::make_shared<MockCoreWorkerClient>(
+        CoreWorkerClientPool::GetDefaultUnavailableTimeoutCallback(
+            gcs_client.get(),
+            client_pool.get(),
+            [&raylet_client](const std::string &, int32_t) { return raylet_client; },
+            addr));
+  });
 
-TEST_P(DefaultUnavailableTimeoutCallbackTest, NodeDeath) {
-  // Add 2 worker clients to the pool.
-  // worker_client_1 unavailable calls:
-  // 1. Node info hasn't been cached yet, but GCS knows it's alive.
-  // 2. Node is alive and worker is alive.
-  // 3. Node is dead according to cache + GCS, should disconnect.
-  // worker_client_2 unavailable calls:
-  // 1. Subscriber cache and GCS don't know about node. Means the node is dead and the GCS
-  //    had to discard to keep its cache size in check, should disconnect.
+  auto core_worker_client = client_pool->GetOrConnect(CreateRandomAddress("1"));
+  ASSERT_EQ(client_pool->Size(), 1);
 
-  auto &mock_node_accessor = gcs_client_.MockNodeAccessor();
-  auto invoke_with_node_info_vector = [](std::vector<rpc::GcsNodeInfo> node_info_vector) {
-    return Invoke(
-        [node_info_vector](const gcs::MultiItemCallback<rpc::GcsNodeInfo> &callback,
-                           int64_t,
-                           std::optional<NodeID>) {
-          callback(Status::OK(), node_info_vector);
-        });
-  };
+  // Alive node first time.
+  // Dead node second time.
+  EXPECT_CALL(gcs_client->MockNodeAccessor(), Get(_, true))
+      .WillOnce(Return(node_info.get()))
+      .WillOnce(Return(nullptr));
 
-  auto worker_1_address = CreateRandomAddress("1");
-  auto worker_2_address = CreateRandomAddress("2");
-  auto worker_1_client = dynamic_cast<MockCoreWorkerClient *>(
-      client_pool_->GetOrConnect(worker_1_address).get());
-  ASSERT_EQ(client_pool_->Size(), 1);
-  auto worker_2_client = dynamic_cast<MockCoreWorkerClient *>(
-      client_pool_->GetOrConnect(worker_2_address).get());
-  ASSERT_EQ(client_pool_->Size(), 2);
-
-  auto worker_1_node_id = NodeID::FromBinary(worker_1_address.raylet_id());
-  auto worker_2_node_id = NodeID::FromBinary(worker_2_address.raylet_id());
-
-  rpc::GcsNodeInfo node_info_alive;
-  node_info_alive.set_state(rpc::GcsNodeInfo::ALIVE);
-  rpc::GcsNodeInfo node_info_dead;
-  node_info_dead.set_state(rpc::GcsNodeInfo::DEAD);
-  if (is_subscribed_to_node_change_) {
-    EXPECT_CALL(mock_node_accessor, Get(worker_1_node_id, /*filter_dead_nodes=*/false))
-        .WillOnce(Return(nullptr))
-        .WillOnce(Return(&node_info_alive))
-        .WillOnce(Return(&node_info_dead));
-    EXPECT_CALL(mock_node_accessor,
-                AsyncGetAll(_, _, std::make_optional(worker_1_node_id)))
-        .WillOnce(invoke_with_node_info_vector({node_info_alive}));
-    EXPECT_CALL(mock_node_accessor, Get(worker_2_node_id, /*filter_dead_nodes=*/false))
-        .WillOnce(Return(nullptr));
-    EXPECT_CALL(mock_node_accessor,
-                AsyncGetAll(_, _, std::make_optional(worker_2_node_id)))
-        .WillOnce(invoke_with_node_info_vector({}));
-  } else {
-    EXPECT_CALL(mock_node_accessor,
-                AsyncGetAll(_, _, std::make_optional(worker_1_node_id)))
-        .WillOnce(invoke_with_node_info_vector({node_info_alive}))
-        .WillOnce(invoke_with_node_info_vector({node_info_alive}))
-        .WillOnce(invoke_with_node_info_vector({node_info_dead}));
-    EXPECT_CALL(mock_node_accessor,
-                AsyncGetAll(_, _, std::make_optional(worker_2_node_id)))
-        .WillOnce(invoke_with_node_info_vector({}));
-  }
-
-  // Worker is alive when node is alive.
-  EXPECT_CALL(*raylet_client_, IsLocalWorkerDead(_, _))
-      .Times(2)
-      .WillRepeatedly(
+  // Alive worker first time.
+  EXPECT_CALL(*raylet_client, IsLocalWorkerDead(_, _))
+      .WillOnce(
           Invoke([](const WorkerID &,
                     const rpc::ClientCallback<rpc::IsLocalWorkerDeadReply> &callback) {
             rpc::IsLocalWorkerDeadReply reply;
@@ -208,41 +135,41 @@ TEST_P(DefaultUnavailableTimeoutCallbackTest, NodeDeath) {
             callback(Status::OK(), std::move(reply));
           }));
 
-  worker_1_client->unavailable_timeout_callback_();
-  ASSERT_EQ(client_pool_->Size(), 2);
-  worker_1_client->unavailable_timeout_callback_();
-  ASSERT_EQ(client_pool_->Size(), 2);
-  worker_1_client->unavailable_timeout_callback_();
-  ASSERT_EQ(client_pool_->Size(), 1);
-  worker_2_client->unavailable_timeout_callback_();
-  ASSERT_EQ(client_pool_->Size(), 0);
+  // Stays connected first time.
+  dynamic_cast<MockCoreWorkerClient *>(core_worker_client.get())
+      ->unavailable_timeout_callback_();
+  ASSERT_EQ(client_pool->Size(), 1);
+
+  // Disconnected second time.
+  dynamic_cast<MockCoreWorkerClient *>(core_worker_client.get())
+      ->unavailable_timeout_callback_();
+  ASSERT_EQ(client_pool->Size(), 0);
 }
 
-TEST_P(DefaultUnavailableTimeoutCallbackTest, WorkerDeath) {
-  // Add the client to the pool.
-  // 1st call - Node is alive and worker is alive.
-  // 2nd call - Node is alive and worker is dead, client should be disconnected.
+TEST_F(CoreWorkerClientPoolTest, TestGetDefaultUnavailableTimeoutCallbackWorkerDead) {
+  auto gcs_client = std::make_unique<MockGcsClient>();
+  auto raylet_client = std::make_shared<MockRayletClientInterface>();
+  auto node_info = std::make_unique<rpc::GcsNodeInfo>();
 
-  auto core_worker_client = dynamic_cast<MockCoreWorkerClient *>(
-      client_pool_->GetOrConnect(CreateRandomAddress("1")).get());
-  ASSERT_EQ(client_pool_->Size(), 1);
+  std::unique_ptr<CoreWorkerClientPool> client_pool;
+  client_pool = std::make_unique<CoreWorkerClientPool>([&](const rpc::Address &addr) {
+    return std::make_shared<MockCoreWorkerClient>(
+        CoreWorkerClientPool::GetDefaultUnavailableTimeoutCallback(
+            gcs_client.get(),
+            client_pool.get(),
+            [&raylet_client](const std::string &, int32_t) { return raylet_client; },
+            addr));
+  });
+  auto core_worker_client = client_pool->GetOrConnect(CreateRandomAddress("1"));
+  ASSERT_EQ(client_pool->Size(), 1);
 
-  rpc::GcsNodeInfo node_info_alive;
-  node_info_alive.set_state(rpc::GcsNodeInfo::ALIVE);
-  if (is_subscribed_to_node_change_) {
-    EXPECT_CALL(gcs_client_.MockNodeAccessor(), Get(_, /*filter_dead_nodes=*/false))
-        .Times(2)
-        .WillRepeatedly(Return(&node_info_alive));
-  } else {
-    EXPECT_CALL(gcs_client_.MockNodeAccessor(), AsyncGetAll(_, _, _))
-        .Times(2)
-        .WillRepeatedly(Invoke(
-            [&](const gcs::MultiItemCallback<rpc::GcsNodeInfo> &callback,
-                int64_t,
-                std::optional<NodeID>) { callback(Status::OK(), {node_info_alive}); }));
-  }
-
-  EXPECT_CALL(*raylet_client_, IsLocalWorkerDead(_, _))
+  // Gives alive node both times.
+  EXPECT_CALL(gcs_client->MockNodeAccessor(), Get(_, true))
+      .WillOnce(Return(node_info.get()))
+      .WillOnce(Return(node_info.get()));
+  // Gives alive worker first time.
+  // Gives dead worker second time.
+  EXPECT_CALL(*raylet_client, IsLocalWorkerDead(_, _))
       .WillOnce(
           Invoke([](const WorkerID &,
                     const rpc::ClientCallback<rpc::IsLocalWorkerDeadReply> &callback) {
@@ -258,16 +185,16 @@ TEST_P(DefaultUnavailableTimeoutCallbackTest, WorkerDeath) {
             callback(Status::OK(), std::move(reply));
           }));
 
-  // Disconnects the second time.
-  core_worker_client->unavailable_timeout_callback_();
-  ASSERT_EQ(client_pool_->Size(), 1);
-  core_worker_client->unavailable_timeout_callback_();
-  ASSERT_EQ(client_pool_->Size(), 0);
-}
+  // First time client should still be connected.
+  dynamic_cast<MockCoreWorkerClient *>(core_worker_client.get())
+      ->unavailable_timeout_callback_();
+  ASSERT_EQ(client_pool->Size(), 1);
 
-INSTANTIATE_TEST_SUITE_P(IsSubscribedToNodeChange,
-                         DefaultUnavailableTimeoutCallbackTest,
-                         ::testing::Values(true, false));
+  // Second time client should be disconnected.
+  dynamic_cast<MockCoreWorkerClient *>(core_worker_client.get())
+      ->unavailable_timeout_callback_();
+  ASSERT_EQ(client_pool->Size(), 0);
+}
 
 }  // namespace rpc
 }  // namespace ray
