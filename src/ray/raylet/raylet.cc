@@ -113,7 +113,7 @@ Raylet::Raylet(instrumented_io_context &main_service,
 Raylet::~Raylet() {}
 
 void Raylet::Start() {
-  RegisterGcs();
+  RAY_CHECK_OK(RegisterGcs());
 
   // Start listening for clients.
   DoAccept();
@@ -129,7 +129,7 @@ void Raylet::Stop() {
   acceptor_.close();
 }
 
-void Raylet::RegisterGcs() {
+ray::Status Raylet::RegisterGcs() {
   auto register_callback = [this](const Status &status) {
     RAY_CHECK_OK(status);
     RAY_LOG(INFO) << "Raylet of id, " << self_node_id_
@@ -139,10 +139,11 @@ void Raylet::RegisterGcs() {
                   << " object_manager address: " << self_node_info_.node_manager_address()
                   << ":" << self_node_info_.object_manager_port()
                   << " hostname: " << self_node_info_.node_manager_hostname();
-    node_manager_.RegisterGcs();
+    RAY_CHECK_OK(node_manager_.RegisterGcs());
   };
 
-  RAY_CHECK_OK(gcs_client_.Nodes().RegisterSelf(self_node_info_, register_callback));
+  RAY_RETURN_NOT_OK(gcs_client_.Nodes().RegisterSelf(self_node_info_, register_callback));
+  return Status::OK();
 }
 
 void Raylet::DoAccept() {
